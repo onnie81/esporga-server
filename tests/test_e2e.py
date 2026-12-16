@@ -100,6 +100,21 @@ class EndToEnd(unittest.TestCase):
         [(_, state, status, _, _)] = self.jobs('t2')
         self.assertEqual((state, status), ('failed', 'no-rom'))
 
+    def test_rom_registered_by_an_older_server_is_not_served(self):
+        agent = self.enroll(['--once'])
+        agent.communicate(timeout=60)
+        rom = f'{self.tmp.name}/server-roms/demo/demo.3ds'
+        sha = hashlib.sha256(self.rom).hexdigest()
+        with sqlite3.connect(f'{self.tmp.name}/data/esporga.db') as c:
+            c.execute('insert into blobs(sha256, name, size, path, mtime, added) values(?,?,?,?,?,?)',
+                      (sha, 'demo.3ds', len(self.rom), rom, os.path.getmtime(rom), time.time()))
+        with open(f'{self.tmp.name}/agent/agent.json') as f:
+            token = json.load(f)['token']
+        r = urllib.request.Request(f'{self.url}/v1/blob/{sha}', headers={'Authorization': 'Bearer ' + token})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(r)
+        self.assertEqual(e.exception.code, 404)
+
     def test_unapproved_device_is_refused(self):
         r = urllib.request.Request(f'{self.url}/v1/poll', headers={'Authorization': 'Bearer nope'})
         with self.assertRaises(urllib.error.HTTPError) as e:

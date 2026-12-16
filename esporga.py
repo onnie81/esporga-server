@@ -79,8 +79,14 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def in_roms(path):
+    return bool(ROMS) and os.path.commonpath([os.path.abspath(path), os.path.abspath(ROMS)]) == os.path.abspath(ROMS)
+
+
 def add_blob(path, name=None, copy=False):
     """Registers a file for download by content hash. Large files stay where they are unless copy is set."""
+    if in_roms(path):
+        raise ValueError(f'{path} is in the ROM folder; ROMs are never sent to devices')
     st = os.stat(path)
     with db() as c:
         r = c.execute('select sha256 from blobs where path=? and size=? and mtime=?', (os.path.abspath(path), st.st_size, st.st_mtime)).fetchone()
@@ -369,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
     def blob(self, sha):
         with db() as c:
             r = c.execute('select * from blobs where sha256=?', (sha,)).fetchone()
-        if not r or not os.path.exists(r['path']):
+        if not r or not os.path.exists(r['path']) or in_roms(r['path']):
             return self.send_json(404)
         size = os.path.getsize(r['path'])
         start, end = 0, size - 1
