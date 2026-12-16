@@ -5,13 +5,15 @@
 
 usage: esporga.py serve [--host 127.0.0.1] [--port 8790]
        esporga.py devices
-       esporga.py approve <code> [--name <name>]
+       esporga.py approve <code> [--name <name>] [--send-roms]
+       esporga.py device <name> --send-roms on|off
        esporga.py driver <name> <zip>
        esporga.py drivers
        esporga.py submit --device <name> --game <golden dir> --state <frame> --cores <a,b> [--drivers stock,<name>]
                          [--reps 4] [--frames 450] [--load-at 30] [--shots 250,420] [--option k=v]... [--env K=V]...
                          [--batch <name>] [--priority N] [--timeout 300] [--cooldown-c 2] [--cooldown-max 300]
                          [--cores-dir <dir>] [--api vulkan|gles] [--shader-cache warm|cold] [--no-warmup]
+       esporga.py roms --device <name> (--games <a,b> | --games-file <file> | --all) [--batch <name>] [--priority N]
        esporga.py jobs [--batch <name>]
        esporga.py cancel <batch>
        esporga.py results <batch> [--from 151] [--to 420]
@@ -22,7 +24,7 @@ environment:
   ESPORGA_GOLDENS_WIN  Windows copies of the save states, same layout (default: none)
   ESPORGA_CORES        cores, <name>/azahar_libretro.so or .dll with build.json (default ./cores)
   ESPORGA_CORES_WIN    cores for Windows devices (default: ESPORGA_CORES)
-  ESPORGA_ROMS         the server's own ROM folder, only read to identify ROMs in job specs (default: none)
+  ESPORGA_ROMS         ROMs, at the paths the golden manifests name; sent to devices with sending ROMs on (default ./roms)
   ESPORGA_DIST         agent packages offered for install (default $ESPORGA_HOME/dist)
 """
 import hashlib, io, json, os, re, secrets, shutil, sqlite3, sys, tarfile, threading, time
@@ -35,7 +37,8 @@ GOLD = os.path.abspath(os.environ.get('ESPORGA_GOLDENS', 'goldens'))
 GOLD_WIN = os.environ.get('ESPORGA_GOLDENS_WIN', '')
 CORES = os.path.abspath(os.environ.get('ESPORGA_CORES', 'cores'))
 CORES_WIN = os.environ.get('ESPORGA_CORES_WIN', '') or CORES
-ROMS = os.environ.get('ESPORGA_ROMS', '')
+ROMS = os.path.abspath(os.environ.get('ESPORGA_ROMS', 'roms'))
+ROM_EXT = ('.3ds', '.cci', '.cxi', '.zcci', '.zcxi')
 DIST = os.environ.get('ESPORGA_DIST', '') or f'{ROOT}/dist'
 DEFAULT_ENV = {'AZAHAR_FIXED_CLOCK': '1', 'AZAHAR_NO_BAR': '1', 'AZAHAR_MSAA': '0', 'AZAHAR_ASYNC_SHADERS': '0',
                'AZAHAR_FRAGMENT_INTERPRETER': '0', 'AZAHAR_PRESENT_WAIT': '1'}
@@ -44,13 +47,13 @@ _lock = threading.Lock()
 
 SCHEMA = '''
 create table if not exists devices(id text primary key, name text, info text, code text, token_hash text, pending_token text,
-  approved integer default 0, created real, last_seen real, telemetry text);
-create table if not exists blobs(sha256 text primary key, name text, size integer, path text, mtime real, added real);
+  approved integer default 0, created real, last_seen real, telemetry text, send_roms integer default 0);
+create table if not exists blobs(sha256 text primary key, name text, size integer, path text, mtime real, added real,
+  rom integer default 0);
 create table if not exists drivers(name text primary key, sha256 text);
 create table if not exists jobs(id integer primary key autoincrement, device text, batch text, seq integer, label text, spec text,
   state text default 'queued', attempts integer default 0, created real, started real, finished real, status text, exit_code integer,
   priority integer default 0);
-create table if not exists roms(path text primary key, size integer, mtime real, sha256 text, title_id text, usize integer);
 '''
 
 
@@ -65,6 +68,15 @@ def init():
     os.makedirs(RESULTS, exist_ok=True)
     with db() as c:
         c.executescript(SCHEMA)
+        # databases of older servers: priorities, sending ROMs off for every device, ROM blobs marked as such
+        for table, column, decl in (('jobs', 'priority', 'integer default 0'), ('devices', 'send_roms', 'integer default 0'),
+                                    ('blobs', 'rom', 'integer default 0')):
+            if column not in [r[1] for r in c.execute(f'pragma table_info({table})')]:
+                c.execute(f'alter table {table} add column {column} {decl}')
+                if table == 'blobs':
+                    for r in c.execute('select sha256, name, path from blobs').fetchall():
+                        if is_rom_file(r['name'], r['path']):
+                            c.execute('update blobs set rom=1 where sha256=?', (r['sha256'],))
 
 
 def token_hash(t):
@@ -79,12 +91,19 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def add_blob(path, name=None, copy=False):
-    """Registers a file for download by content hash. Large files stay where they are unless copy is set."""
+def is_rom_file(name, path):
+    return (name or '').lower().endswith(ROM_EXT) or os.path.commonpath([os.path.abspath(path), ROMS]) == ROMS
+
+
+def add_blob(path, name=None, copy=False, rom=False):
+    """Registers a file for download by content hash. Large files stay where they are unless copy is set.
+    A ROM is only sent to devices with sending ROMs on."""
     st = os.stat(path)
     with db() as c:
         r = c.execute('select sha256 from blobs where path=? and size=? and mtime=?', (os.path.abspath(path), st.st_size, st.st_mtime)).fetchone()
         if r:
+            if rom:
+                c.execute('update blobs set rom=1 where sha256=?', (r['sha256'],))
             return r['sha256'], st.st_size
     sha = sha256_file(path)
     where = os.path.abspath(path)
@@ -94,8 +113,8 @@ def add_blob(path, name=None, copy=False):
             shutil.copyfile(path, where + '.tmp')
             os.replace(where + '.tmp', where)
     with db() as c:
-        c.execute('insert or replace into blobs(sha256, name, size, path, mtime, added) values(?,?,?,?,?,?)',
-                  (sha, name or os.path.basename(path), st.st_size, where, st.st_mtime, time.time()))
+        c.execute('insert or replace into blobs(sha256, name, size, path, mtime, added, rom) values(?,?,?,?,?,?,?)',
+                  (sha, name or os.path.basename(path), st.st_size, where, st.st_mtime, time.time(), int(rom)))
     return sha, st.st_size
 
 
@@ -131,34 +150,6 @@ def rom_ident(path):
             usize = os.path.getsize(path)
     off = 0x118 if under == 'NCCH' else 0x108
     return '%016x' % struct.unpack_from('<Q', data, off)[0], usize
-
-
-def rom_spec(man):
-    """What a job says about its ROM, never the ROM itself: the manifest's name, and hashes from the manifest or,
-    when the server has its own copy in ESPORGA_ROMS, from that copy."""
-    rel = man['rom']
-    spec = {'name': os.path.basename(rel), 'path': rel}
-    for k in ('sha256', 'sha1', 'size', 'title_id', 'usize'):
-        if man.get(f'rom_{k}') is not None:
-            spec[k] = man[f'rom_{k}']
-    local = os.path.join(ROMS, rel) if ROMS else ''
-    if 'sha256' not in spec and local and os.path.isfile(local):
-        st = os.stat(local)
-        with db() as c:
-            r = c.execute('select * from roms where path=? and size=? and mtime=?', (local, st.st_size, st.st_mtime)).fetchone()
-        if not r:
-            try:
-                tid, usize = rom_ident(local)
-            except Exception:
-                tid, usize = '', 0
-            with db() as c:
-                c.execute('insert or replace into roms(path, size, mtime, sha256, title_id, usize) values(?,?,?,?,?,?)',
-                          (local, st.st_size, st.st_mtime, sha256_file(local), tid, usize))
-                r = c.execute('select * from roms where path=?', (local,)).fetchone()
-        spec.update(sha256=r['sha256'], size=r['size'])
-        if r['title_id']:
-            spec.update(title_id=r['title_id'], usize=r['usize'])
-    return spec
 
 
 def tar_dir(base, names):
@@ -238,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == '/v1/poll':
             return self.poll(d)
         if u.path.startswith('/v1/blob/'):
-            return self.blob(u.path[len('/v1/blob/'):])
+            return self.blob(d, u.path[len('/v1/blob/'):])
         self.send_json(404)
 
     def do_POST(self):
@@ -298,13 +289,16 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("update jobs set state='failed', status='lost', finished=? where id=?", (now, j['id']))
                 else:
                     c.execute("update jobs set state='queued', started=null where id=?", (j['id'],))
-            q = "select * from jobs where device=? and state='queued' order by priority desc, id limit 1"
-            j = c.execute(q, (d['name'],)).fetchone() or c.execute(q, (d['id'],)).fetchone()
+            fetch = 1 if d['send_roms'] and fetch_ok(d) else 0
+            q = "select * from jobs where device=? and state='queued' and (label != 'fetch' or ?) order by priority desc, id limit 1"
+            j = c.execute(q, (d['name'], fetch)).fetchone() or c.execute(q, (d['id'], fetch)).fetchone()
             if not j:
                 return self.send_json(204)
             c.execute("update jobs set state='running', started=?, attempts=attempts+1 where id=?", (now, j['id']))
         spec = json.loads(j['spec'])
         spec.update(id=j['id'], batch=j['batch'], seq=j['seq'], label=j['label'])
+        if isinstance(spec.get('rom'), dict):
+            spec['rom']['download'] = bool(d['send_roms'])
         self.send_json(200, spec)
 
     @staticmethod
@@ -366,11 +360,13 @@ class Handler(BaseHTTPRequestHandler):
         with open(path, 'rb') as f:
             shutil.copyfileobj(f, self.wfile)
 
-    def blob(self, sha):
+    def blob(self, d, sha):
         with db() as c:
             r = c.execute('select * from blobs where sha256=?', (sha,)).fetchone()
         if not r or not os.path.exists(r['path']):
             return self.send_json(404)
+        if (r['rom'] or is_rom_file(r['name'], r['path'])) and not d['send_roms']:
+            return self.send_json(403, {'error': 'sending ROMs is off for this device'})
         size = os.path.getsize(r['path'])
         start, end = 0, size - 1
         rng = self.headers.get('Range', '')
@@ -448,6 +444,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(204)
 
 
+def agent_info(d):
+    tel = json.loads(d['telemetry'] or '{}') if d['telemetry'] else {}
+    return tel.get('device') or (json.loads(d['info']) if d['info'] else {})
+
+
+def fetch_ok(d):
+    """Fetch jobs (ROMs into the ROM folder chosen at install) go only to agents that know them: Windows 0.1.3 and later."""
+    i = agent_info(d)
+    try:
+        return i.get('os') == 'windows' and tuple(map(int, str(i.get('agent', '0')).split('.'))) >= (0, 1, 3)
+    except ValueError:
+        return False
+
+
 def opt_list(args, flag):
     return [args[i + 1] for i, a in enumerate(args) if a == flag]
 
@@ -471,7 +481,8 @@ def cmd_devices(_):
             if r['telemetry']:
                 info.update(json.loads(r['telemetry']).get('device') or {})
             seen = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['last_seen'] or 0))
-            print(f"{r['name']:12s} {'approved' if r['approved'] else 'pending ':8s} code {r['code']}  {info.get('model', '')} "
+            print(f"{r['name']:12s} {'approved' if r['approved'] else 'pending ':8s} code {r['code']}  "
+                  f"roms {'sent' if r['send_roms'] else 'own '}  {info.get('model', '')} "
                   f"{info.get('gpu', '')} {info.get('os', '')} {info.get('android', '')} agent {info.get('agent', '')}  last seen {seen}")
             if r['telemetry']:
                 print(f"             telemetry {r['telemetry'][:200]}")
@@ -480,14 +491,60 @@ def cmd_devices(_):
 def cmd_approve(args):
     code = args[0].upper()
     name = opt(args, '--name')
+    send = '--send-roms' in args
     token = secrets.token_urlsafe(32)
     with db() as c:
         r = c.execute('select * from devices where code=? and approved=0', (code,)).fetchone()
         if not r:
             sys.exit(f'no pending device with code {code}')
-        c.execute('update devices set approved=1, token_hash=?, pending_token=?, name=? where id=?',
-                  (token_hash(token), token, name or r['name'], r['id']))
-    print(f'approved {name or r["name"]} ({r["id"]})')
+        c.execute('update devices set approved=1, token_hash=?, pending_token=?, name=?, send_roms=? where id=?',
+                  (token_hash(token), token, name or r['name'], int(send), r['id']))
+    print(f'approved {name or r["name"]} ({r["id"]}), sending ROMs {"on" if send else "off"}')
+
+
+def cmd_device(args):
+    name, value = args[0], opt(args, '--send-roms')
+    if value not in ('on', 'off'):
+        sys.exit('usage: esporga.py device <name> --send-roms on|off')
+    with db() as c:
+        n = c.execute('update devices set send_roms=? where name=? or id=?', (int(value == 'on'), name, name)).rowcount
+    if not n:
+        sys.exit(f'no device {name}')
+    print(f'{name}: sending ROMs {value}')
+
+
+def cmd_roms(args):
+    device = opt(args, '--device')
+    with db() as c:
+        d = c.execute('select * from devices where name=? or id=?', (device, device)).fetchone()
+    if not d or agent_info(d).get('os') != 'windows':
+        sys.exit(f'{device}: fetch jobs are for Windows agents')
+    if not d['send_roms']:
+        sys.exit(f'{device}: sending ROMs is off (esporga.py device {device} --send-roms on)')
+    if '--all' in args:
+        games = sorted(g for g in os.listdir(GOLD) if os.path.isfile(f'{GOLD}/{g}/manifest.json') and
+                       json.load(open(f'{GOLD}/{g}/manifest.json')).get('states'))
+    elif '--games-file' in args:
+        games = [l.split()[0] for l in open(opt(args, '--games-file')) if l.strip()]
+    else:
+        games = opt(args, '--games', '').split(',')
+    batch = opt(args, '--batch', time.strftime(f'roms-{device}-%Y%m%d-%H%M%S'))
+    seen, seq = set(), 0
+    for g in [g for g in games if g]:
+        rom_path = f"{ROMS}/{json.load(open(f'{GOLD}/{g}/manifest.json'))['rom']}"
+        if not os.path.isfile(rom_path):
+            print(f'{g}: no ROM at {rom_path}')
+            continue
+        sha, size = add_blob(rom_path, rom=True)
+        if sha in seen:
+            continue
+        seen.add(sha)
+        spec = {'kind': 'fetch', 'game': g, 'roms': [{'sha256': sha, 'size': size, 'name': os.path.basename(rom_path)}]}
+        with db() as c:
+            c.execute('insert into jobs(device, batch, seq, label, spec, created, priority) values(?,?,?,?,?,?,?)',
+                      (device, batch, seq, 'fetch', json.dumps(spec), time.time(), int(opt(args, '--priority', '0'))))
+        seq += 1
+    print(f'batch {batch}: {seq} ROMs for {device}' + ('' if fetch_ok(d) else ' (queued until its agent is 0.1.3 or later)'))
 
 
 def cmd_driver(args):
@@ -527,7 +584,13 @@ def cmd_submit(args):
     st_keys = next((e.get('keys') for e in man.get('states', []) if str(e.get('frame')) == str(frame)), None)
     if isinstance(st_keys, str) and ':' in st_keys and 'AZAHAR_KEYS' not in env:
         env['AZAHAR_KEYS'] = st_keys
-    rom = rom_spec(man)
+    rom_path = f"{ROMS}/{man['rom']}"
+    rom_sha, rom_size = add_blob(rom_path, rom=True)
+    try:
+        rom_tid, rom_usize = rom_ident(rom_path)
+    except Exception:
+        rom_tid, rom_usize = '', 0
+    rom = {'sha256': rom_sha, 'size': rom_size, 'name': os.path.basename(rom_path), 'title_id': rom_tid, 'usize': rom_usize}
     with db() as c:
         dr = c.execute('select info from devices where name=? or id=?', (device, device)).fetchone()
     windows = bool(dr and dr['info'] and json.loads(dr['info']).get('os') == 'windows')
@@ -640,8 +703,9 @@ def main():
         sys.exit(__doc__)
     init()
     cmd, args = sys.argv[1], sys.argv[2:]
-    {'serve': cmd_serve, 'devices': cmd_devices, 'approve': cmd_approve, 'driver': cmd_driver, 'drivers': cmd_drivers,
-     'submit': cmd_submit, 'jobs': cmd_jobs, 'results': cmd_results, 'cancel': cmd_cancel}.get(cmd, lambda _: sys.exit(__doc__))(args)
+    {'serve': cmd_serve, 'devices': cmd_devices, 'approve': cmd_approve, 'device': cmd_device, 'driver': cmd_driver,
+     'drivers': cmd_drivers, 'submit': cmd_submit, 'roms': cmd_roms, 'jobs': cmd_jobs, 'results': cmd_results,
+     'cancel': cmd_cancel}.get(cmd, lambda _: sys.exit(__doc__))(args)
 
 
 if __name__ == '__main__':

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # Copyright © 2026 Danele Murua
 # SPDX-License-Identifier: MIT
-"""Minimal agent for testing the server: enrolls, polls, runs jobs and uploads their results.
-ROMs are looked up in the --roms folder, by sha256 and size when the job has them, else by sha1, else by name.
-With --runner, jobs run with the Esporga runner; without it, the run is simulated (frame and perf logs only).
+"""Minimal agent for testing the server: enrolls, polls, runs jobs and fetch jobs, and uploads their results.
+The ROM folder (default <state dir>/roms) is searched by sha256 and size. A ROM the device lacks is downloaded into
+it when the job offers it; otherwise the job ends as no-rom. With --runner, jobs run with the Esporga runner;
+without it, the run is simulated (frame and perf logs only). --os and --agent are what it reports at enrollment.
 
-usage: fake_agent.py <server url> <state dir> [--roms <dir>] [--runner <esporga_runner>] [--once] [--jobs N]"""
+usage: fake_agent.py <server url> <state dir> [--roms <dir>] [--runner <esporga_runner>] [--os linux] [--agent fake]
+                     [--once] [--jobs N]"""
 import hashlib, io, json, os, subprocess, sys, tarfile, time, urllib.error, urllib.request, uuid
 
 
@@ -14,7 +16,7 @@ def arg(flag, default=None):
 
 
 base, sd = sys.argv[1].rstrip('/'), sys.argv[2]
-roms_dir, runner = arg('--roms', ''), arg('--runner', '')
+roms_dir, runner = arg('--roms', os.path.join(sys.argv[2], 'roms')), arg('--runner', '')
 max_jobs = int(arg('--jobs', '0'))
 os.makedirs(sd, exist_ok=True)
 cfg_path = f'{sd}/agent.json'
@@ -50,17 +52,44 @@ def blob(sha, dest):
 
 
 def find_rom(rs):
-    if not roms_dir:
-        return None
-    files = [os.path.join(dp, f) for dp, _, fs in os.walk(roms_dir) for f in fs]
-    if rs.get('sha256'):
-        for p in files:
-            if os.path.getsize(p) == rs.get('size', os.path.getsize(p)) and file_hash(p, 'sha256') == rs['sha256']:
+    for dp, _, fs in os.walk(roms_dir):
+        for f in fs:
+            p = os.path.join(dp, f)
+            if os.path.getsize(p) == rs['size'] and file_hash(p, 'sha256') == rs['sha256']:
                 return p
-        return None
-    if rs.get('sha1'):
-        return next((p for p in files if file_hash(p, 'sha1') == rs['sha1']), None)
-    return next((p for p in files if os.path.basename(p) == rs['name']), None)
+    return None
+
+
+def obtain_rom(rs):
+    """The ROM from the ROM folder, or downloaded into it. None when the device lacks it and the server does not send it."""
+    rom = find_rom(rs)
+    if rom or rs.get('download') is False:
+        return rom
+    os.makedirs(roms_dir, exist_ok=True)
+    dest = os.path.join(roms_dir, rs['name'])
+    if os.path.exists(dest):
+        dest = os.path.join(roms_dir, rs['sha256'][:12] + '-' + rs['name'])
+    try:
+        return blob(rs['sha256'], dest)
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 404):
+            return None
+        raise
+
+
+def fetch(job):
+    """A fetch job: the listed ROMs end up in the ROM folder."""
+    out = f"{sd}/jobs/{job['id']}/out"
+    os.makedirs(out, exist_ok=True)
+    roms, status = [], 'done'
+    for rs in job.get('roms') or []:
+        rom = obtain_rom(rs)
+        roms.append({'name': rs['name'], 'sha256': rs['sha256'], 'path': rom})
+        status = status if rom else 'failed'
+    with open(f'{out}/job.json', 'w') as f:
+        json.dump({'spec': job, 'roms': roms}, f)
+    upload(job, out, status, 0 if status == 'done' else 1)
+    return status
 
 
 def simulate(job, out):
@@ -106,8 +135,8 @@ def upload(job, out, status, rc):
 done = 0
 while True:
     if not cfg.get('token'):
-        r = json.load(req('/v1/enroll', json.dumps({'device_id': cfg['device_id'], 'model': 'fake', 'os': 'linux',
-                                                    'agent': 'fake'}).encode(), {'Content-Type': 'application/json'}))
+        r = json.load(req('/v1/enroll', json.dumps({'device_id': cfg['device_id'], 'model': 'fake', 'os': arg('--os', 'linux'),
+                                                    'agent': arg('--agent', 'fake')}).encode(), {'Content-Type': 'application/json'}))
         if r.get('token'):
             cfg['token'] = r['token']
             json.dump(cfg, open(cfg_path, 'w'))
@@ -123,9 +152,18 @@ while True:
             time.sleep(1)
             continue
         job = json.load(r)
+    if job.get('kind') == 'fetch':
+        print('fetch', job['id'], fetch(job), flush=True)
+        done += 1
+        if max_jobs and done >= max_jobs:
+            break
+        continue
     out = f"{sd}/jobs/{job['id']}/out"
     os.makedirs(out, exist_ok=True)
-    rom = find_rom(job['rom'])
+    try:
+        rom = obtain_rom(job['rom'])
+    except (OSError, RuntimeError, urllib.error.URLError):
+        rom = None
     if rom is None:
         status, rc = 'no-rom', -1
     else:

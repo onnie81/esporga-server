@@ -21,6 +21,13 @@ and cores), `model`, `gpu`, `android`, `agent`.
 
 The server stores only the SHA-256 of a token. An agent repeats `enroll` until it has a token.
 
+## Sending ROMs
+
+Each device has a setting, chosen by the operator, for whether the server sends it ROMs: `approve <code> --send-roms`,
+`device <name> --send-roms on|off`. With it on, the server uploads from its ROM folder a ROM the device does not have.
+With it off, the device uses its own copies only. A device that has a ROM uses its own copy either way. The server
+opens the database of an older server by adding the setting with sending off for every device.
+
 ## Jobs
 
 `GET /v1/poll` answers `204` when there is nothing to run, else `200` with a job spec. An agent polls only when idle:
@@ -35,7 +42,7 @@ Job spec:
 | `id`, `batch`, `seq`, `label` | Job number, batch name, order in the batch, `<core>/<driver>` |
 | `core` | `name`, `sha256`, `size`, `build` (commit of the core, may be empty) |
 | `driver` | `{"name": "stock"}`, a registered driver zip `name`, `sha256`, or a driver already on the device: `sha256`, `lib`, `source: "device"`, `meta` |
-| `rom` | `name`, `path` (relative, as in the golden's manifest), and when known `sha256`, `size`, `sha1`, `title_id`, `usize` |
+| `rom` | `sha256`, `size`, `name`, `title_id`, `usize` (uncompressed size), `download`: whether the server sends the ROM to this device |
 | `state` | `sha256` of the save state, `frame` it was taken at |
 | `saves` | `sha256` of a tar of the game's `sdmc`, `nand` and `sysdata` folders |
 | `game` | Golden directory name |
@@ -47,11 +54,23 @@ Job spec:
 | `api` | `vulkan` or `gles`, when set |
 | `cooldown` | `delta_c`, `max_s`: wait until the SoC is within `delta_c` of its idle temperature, at most `max_s` seconds |
 
-ROMs never go over the wire. The agent resolves `rom` in its own ROM folders: by `sha256` and `size` when given, else by
-`sha1`, else by `name`. When it has no match it reports the job with status `no-rom`.
+The agent looks for the ROM in its ROM folders by `sha256` and `size` and uses its own copy when it has one. When it
+does not and `download` is true, it downloads the ROM from `/v1/blob/<sha256>` into the ROM folder chosen at install
+and keeps it there. When `download` is false it reports the job with status `no-rom`. `download` is set when the job
+is handed out, from the device's setting at that moment.
 
-`GET /v1/blob/<sha256>` downloads a core, driver, save state or saves tar named by a job. `Range: bytes=a-b` is
-supported (`206` with `Content-Range`).
+A fetch job puts ROMs in the ROM folder ahead of time:
+
+```
+{"id": 41, "batch": "roms-pc-20261216", "seq": 0, "label": "fetch", "kind": "fetch", "game": "<golden dir>",
+ "roms": [{"sha256": "...", "size": 123, "name": "<file name>"}]}
+```
+
+The agent downloads each ROM it lacks and reports the job like any other, with a `job.json` listing the ROMs and where
+they ended up. Fetch jobs go only to devices with sending on whose agent handles them (Windows agent 0.1.3 and later).
+
+`GET /v1/blob/<sha256>` downloads a core, driver, save state, saves tar or ROM named by a job. `Range: bytes=a-b` is
+supported (`206` with `Content-Range`). ROM files are served only to devices with sending on; other devices get `403`.
 
 ## Results
 

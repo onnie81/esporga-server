@@ -19,10 +19,26 @@ Python 3.11 or later. The `zstandard` module is optional: with it the server rea
 | `ESPORGA_GOLDENS_WIN` | none | Windows copies of the save states, same layout |
 | `ESPORGA_CORES` | `./cores` | `<name>/azahar_libretro.so` (or `.dll`) and `<name>/build.json` |
 | `ESPORGA_CORES_WIN` | `ESPORGA_CORES` | Cores for Windows devices |
-| `ESPORGA_ROMS` | none | The server's own ROM folder, read only to put hashes of a ROM in job specs |
+| `ESPORGA_ROMS` | `./roms` | ROMs, at the relative paths the golden manifests name |
 | `ESPORGA_DIST` | `$ESPORGA_HOME/dist` | Agent packages offered for install |
 
-ROMs are never sent to devices. Each device keeps its own dumps and the agent finds them by hash or name.
+## Sending ROMs
+
+Whether the server sends ROMs is set per device by the operator, at approval (`approve <code> --send-roms`) or later
+(`device <name> --send-roms on|off`). `devices` shows the setting.
+
+With sending on, the server uploads a ROM from its ROM folder to the device when a job needs it and the device does
+not have it. The device keeps it in the ROM folder chosen when the agent was installed. `roms` queues fetch jobs that
+put ROMs there ahead of time (Windows agents 0.1.3 and later).
+
+With sending off, the device uses its own copies only. A job whose ROM the device lacks ends as `no-rom`, and the
+server answers 403 to the device's requests for ROM files.
+
+A device that already has a ROM, found by its hash, uses its own copy either way. Cores, save states and drivers go to
+every approved device.
+
+The server opens the database of an older server by adding the setting with sending off for every device. Turn it on
+per device: `python3 esporga.py device thor --send-roms on`.
 
 ## Running
 
@@ -38,7 +54,9 @@ umbrella repository's `infra/`.
 | Command | Does |
 |---|---|
 | `devices` | Lists enrolled devices, their codes and last telemetry |
-| `approve <code> [--name <name>]` | Approves a pending device; it gets its token on the next enroll |
+| `approve <code> [--name <name>] [--send-roms]` | Approves a pending device; it gets its token on the next enroll |
+| `device <name> --send-roms on\|off` | Turns sending ROMs to the device on or off; takes effect on its next poll |
+| `roms --device <name> (--games <a,b> \| --games-file <file> \| --all)` | Queues fetch jobs for the games' ROMs |
 | `driver <name> <zip>` | Registers a GPU driver package |
 | `drivers` | Lists registered drivers and the drivers devices report |
 | `submit ...` | Queues a batch (below) |
@@ -87,7 +105,10 @@ The HTTP API and the job spec are in [docs/protocol.md](docs/protocol.md).
 python3 -m unittest -v tests/test_e2e.py
 ```
 
-The test starts a server on a free local port with a temporary `ESPORGA_HOME`, enrolls `fake_agent.py`, approves it,
-runs one job against a synthetic golden and checks the result, and that the ROM can not be downloaded.
+The tests start a server on a free local port with a temporary `ESPORGA_HOME`, enroll `fake_agent.py`, approve it and
+run jobs against a synthetic golden. They check that a device with sending on gets a ROM it lacks, that a device with
+sending off gets 403 for ROM files and ends the job as `no-rom`, that a device with its own copy uses it, that toggling
+takes effect on the next poll, that `roms` fills the agent's ROM folder, and that an older database starts with sending
+off.
 
 `fake_agent.py` also works against a real server: `fake_agent.py <url> <state dir> --roms <dir> --runner <esporga_runner>`.
