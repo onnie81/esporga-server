@@ -274,13 +274,14 @@ class Handler(BaseHTTPRequestHandler):
         now = time.time()
         tel = json.loads(d['telemetry'] or '{}')
         pct = tel.get('battery_pct')
+        low = False
         if pct is not None:
             low = _battery_paused.get(d['id'], False)
             low = pct < 40 if low else pct < 25
             if low != _battery_paused.get(d['id'], False):
                 self.log_message('battery %s %s %d%% charging=%s', 'pause' if low else 'resume', d['name'], pct, tel.get('charging'))
             _battery_paused[d['id']] = low
-            if low:
+            if pct < 10:
                 return self.send_json(204)
         with _lock, db() as c:
             # the agent only asks when idle, so a job still running here was lost (agent or device restart)
@@ -291,6 +292,9 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("update jobs set state='queued', started=null where id=?", (j['id'],))
             fetch = 1 if d['send_roms'] and fetch_ok(d) else 0
             q = "select * from jobs where device=? and state='queued' and (label != 'fetch' or ?) order by priority desc, id limit 1"
+            if low:
+                # Low battery: only ROM downloads, which hardly load the device
+                q = "select * from jobs where device=? and state='queued' and label = 'fetch' and ? order by priority desc, id limit 1"
             j = c.execute(q, (d['name'], fetch)).fetchone() or c.execute(q, (d['id'], fetch)).fetchone()
             if not j:
                 return self.send_json(204)
