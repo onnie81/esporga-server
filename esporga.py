@@ -450,12 +450,16 @@ def agent_info(d):
 
 
 def fetch_ok(d):
-    """Fetch jobs (ROMs into the ROM folder chosen at install) go only to agents that know them: Windows 0.1.3 and later."""
+    """Fetch jobs (ROMs into the ROM folder chosen at install) go only to agents that know them: Windows 0.1.3 and
+    Android 0.1.6 and later."""
     i = agent_info(d)
     try:
-        return i.get('os') == 'windows' and tuple(map(int, str(i.get('agent', '0')).split('.'))) >= (0, 1, 3)
+        version = tuple(map(int, str(i.get('agent', '0')).split('.')))
     except ValueError:
         return False
+    if i.get('os') == 'windows':
+        return version >= (0, 1, 3)
+    return bool(i.get('android')) and version >= (0, 1, 6)
 
 
 def opt_list(args, flag):
@@ -517,8 +521,8 @@ def cmd_roms(args):
     device = opt(args, '--device')
     with db() as c:
         d = c.execute('select * from devices where name=? or id=?', (device, device)).fetchone()
-    if not d or agent_info(d).get('os') != 'windows':
-        sys.exit(f'{device}: fetch jobs are for Windows agents')
+    if not d or not (agent_info(d).get('os') == 'windows' or agent_info(d).get('android')):
+        sys.exit(f'{device}: fetch jobs are for Windows and Android agents')
     if not d['send_roms']:
         sys.exit(f'{device}: sending ROMs is off (esporga.py device {device} --send-roms on)')
     if '--all' in args:
@@ -544,7 +548,7 @@ def cmd_roms(args):
             c.execute('insert into jobs(device, batch, seq, label, spec, created, priority) values(?,?,?,?,?,?,?)',
                       (device, batch, seq, 'fetch', json.dumps(spec), time.time(), int(opt(args, '--priority', '0'))))
         seq += 1
-    print(f'batch {batch}: {seq} ROMs for {device}' + ('' if fetch_ok(d) else ' (queued until its agent is 0.1.3 or later)'))
+    print(f'batch {batch}: {seq} ROMs for {device}' + ('' if fetch_ok(d) else ' (queued until its agent takes fetch jobs)'))
 
 
 def cmd_driver(args):

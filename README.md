@@ -29,7 +29,7 @@ Whether the server sends ROMs is set per device by the operator, at approval (`a
 
 With sending on, the server uploads a ROM from its ROM folder to the device when a job needs it and the device does
 not have it. The device keeps it in the ROM folder chosen when the agent was installed. `roms` queues fetch jobs that
-put ROMs there ahead of time (Windows agents 0.1.3 and later).
+put ROMs there ahead of time (Windows agents 0.1.3 and Android agents 0.1.6 and later).
 
 With sending off, the device uses its own copies only. A job whose ROM the device lacks ends as `no-rom`, and the
 server answers 403 to the device's requests for ROM files.
